@@ -4,7 +4,7 @@ const SHELL = 'rebo-shell-v1';
 const COVERS = 'rebo-covers-v1';
 const FONTS = 'rebo-fonts-v1';
 const MAX_COVERS = 600;
-const FILES = ['./', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/apple-touch-icon.png'];
+const FILES = ['./', 'styles.css', 'app.js', 'books.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/apple-touch-icon.png'];
 const HOME = new URL('./', self.location).href;
 
 self.addEventListener('install', (e) => {

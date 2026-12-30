@@ -193,11 +193,13 @@
       h('div', { class: 'cloth', 'aria-hidden': 'true', style: `background:${cloth(book)}` },
         h('b', null, book.title), h('i', null, book.author)));
     if (book.cover) {
-      const img = h('img', { alt: '', decoding: 'async' });
+      const img = h('img', { alt: '', decoding: 'async', loading: large ? 'eager' : 'lazy' });
+      let retried = false;
       img.addEventListener('load', () => { if (img.naturalWidth < 10) img.remove(); });
       img.addEventListener('error', () => {
         const small = book.cover;
-        if (large && img.getAttribute('src') !== small) img.src = small;
+        if (large && !retried && img.getAttribute('src') !== small) img.src = small;
+        else if (!retried && navigator.onLine) { retried = true; setTimeout(() => { img.src = `${small}${small.startsWith('data:') ? '' : '&again'}`; }, 1500); } // a dropped connection
         else img.remove();
       });
       img.src = large ? bigger(book.cover) : book.cover;
@@ -459,7 +461,7 @@
 
   const fold = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
-  function searchResults() {
+  function searchResults(shelf) {
     const words = fold(query).split(/\s+/).filter(Boolean);
     const hit = (s) => { const f = fold(s); return words.every((w) => f.includes(w)); };
     const matches = books.filter((b) => hit(`${b.title} ${b.author}`));
@@ -467,32 +469,36 @@
       ...(hit(b.about) ? [{ b, n: { type: 'about', text: b.about } }] : []),
       ...b.notes.filter((n) => hit(n.text)).map((n) => ({ b, n })),
     ]);
-    if (!matches.length && !notes.length) {
-      return [h('p', { class: 'nothing' }, `Nothing in your library matches “${query.trim()}”. `,
-        h('button', { type: 'button', class: 'link', onclick: () => openAdd('want', query.trim()) }, 'Look for it as a new book'))];
-    }
+    const mineToo = new Set(books.map((b) => b.olKey));
+    const fresh = searchShelf(query, 12).filter((d) => !mineToo.has(d.olKey)).slice(0, 6);
     return [
       matches.length > 0 && h('section', null, heading('Books'), h('div', { class: 'grid' }, matches.map(bookTile))),
       notes.length > 0 && h('section', null, heading('In your notes'),
         h('div', { class: 'found' }, notes.map(({ b, n }) => h('a', { href: `#/book/${b.id}` },
           h('p', null, n.type === 'quote' ? h('mark', { class: 'quote' }, n.text) : n.text),
           h('small', null, n.page ? `${b.title}, page ${n.page}` : b.title))))),
+      !matches.length && !notes.length && h('p', { class: 'nothing' }, `Nothing in your library matches “${query.trim()}”.`),
+      h('section', null, heading('Add a new book'),
+        fresh.length > 0 && h('ul', { class: 'results' }, fresh.map((d) => resultRow(d, () => shelf, (b) => { location.hash = `#/book/${b.id}`; },
+          (b) => toast(`Added to ${shelfName(b.status)}`, 'Open', () => { location.hash = `#/book/${b.id}`; })))),
+        h('button', { type: 'button', class: 'btn quiet', onclick: () => openAdd(shelf, query.trim()) }, icon('search'), 'Search all books')),
     ].filter(Boolean);
   }
 
   // A screen with a big title, an Add button and a search that replaces what is below it.
   function screen(title, over, status, body) {
     const area = h('div');
-    const fill = () => area.replaceChildren(...(query.trim() ? searchResults() : body()).filter(Boolean));
+    const fill = () => area.replaceChildren(...(query.trim() ? searchResults(status()) : body()).filter(Boolean));
     fill();
+    if (query.trim() && !shelfBooks) loadShelf().then(fill);
     return h('main', { class: 'screen' },
       h('header', { class: 'top' },
         h('div', null, over && h('p', { class: 'over' }, over), h('h1', { tabindex: '-1' }, title)),
         h('button', { type: 'button', class: 'round', 'aria-label': 'Add a book', onclick: () => openAdd(status()) }, icon('plus'))),
       books.length > 0 && h('div', { class: 'search', role: 'search' }, icon('search'),
         h('input', {
-          class: 'input', type: 'search', placeholder: 'Search books, quotes and notes', 'aria-label': 'Search books, quotes and notes',
-          value: query, 'data-k': 'search', oninput: (e) => { query = e.target.value; fill(); },
+          class: 'input', type: 'search', placeholder: 'Search your books and new ones', 'aria-label': 'Search books, quotes and notes',
+          value: query, 'data-k': 'search', oninput: (e) => { query = e.target.value; fill(); if (!shelfBooks) loadShelf().then(fill); },
         })),
       area);
   }
@@ -979,6 +985,22 @@
 
   /* ---------- Dialogs ---------- */
 
+  // The part of the screen the keyboard leaves free. On phones, dialogs fill exactly that.
+  function fitScreen() {
+    const v = window.visualViewport;
+    if (!v || v.scale > 1.01) return; // zoomed in by hand: leave the layout alone
+    const root = document.documentElement;
+    root.style.setProperty('--seen-top', `${Math.max(0, v.offsetTop)}px`);
+    root.style.setProperty('--seen-height', `${v.height}px`);
+    root.classList.toggle('short', v.height < 400);
+    const at = document.activeElement;
+    if (at && at.matches('input, textarea') && at.closest('.dlg-body')) at.scrollIntoView({ block: 'nearest' });
+  }
+  if (window.visualViewport) {
+    visualViewport.addEventListener('resize', fitScreen);
+    visualViewport.addEventListener('scroll', fitScreen);
+  }
+
   function dialog(title, head, body) {
     const dlg = h('dialog', { 'aria-label': title },
       h('div', { class: 'dlg-head' },
@@ -994,6 +1016,7 @@
     dlg.close = () => { HTMLDialogElement.prototype.close.call(dlg); cleanup(); };
     dlg.addEventListener('close', cleanup);
     document.body.append(dlg);
+    fitScreen();
     dlg.showModal();
     return dlg;
   }
@@ -1021,33 +1044,54 @@
     let picture = start.cover || '';
     const err = h('p', { class: 'err', role: 'alert', hidden: true });
     const fail = (m) => { err.textContent = m; err.hidden = !m; };
-    const title = h('input', { class: 'input', required: true, maxlength: '300', value: start.title || '', oninput: () => preview() });
-    const author = h('input', { class: 'input', maxlength: '300', value: start.author || '', oninput: () => preview() });
+    const title = h('input', { class: 'input', required: true, maxlength: '300', value: start.title || '', oninput: () => { suggest(); preview(); } });
+    const author = h('input', { class: 'input', maxlength: '300', value: start.author || '', oninput: () => { suggest(); preview(); } });
     const pages = h('input', { class: 'input', type: 'number', min: '1', max: '99999', step: '1', inputmode: 'numeric', value: start.pages || '' });
     const holder = h('div');
-    const drop = h('button', { type: 'button', class: 'link', onclick: () => { picture = ''; preview(); } }, 'Remove picture');
+    const drop = h('button', { type: 'button', class: 'link', onclick: () => { picture = ''; guess = null; preview(); } }, 'Remove picture');
+    // Typing a title Rebo knows brings its cover, until you choose or remove one yourself.
+    let guess = start.suggest && !picture ? '' : null;
+    const suggest = () => {
+      if (guess === null || picture !== guess) return;
+      const who = wordsOf(author.value);
+      const match = searchShelf(title.value, 10).find((d) => plain(d.title) === plain(title.value) && who.every((w) => plain(d.author).includes(` ${w}`)));
+      picture = guess = match ? match.cover : '';
+    };
     const preview = () => {
       holder.replaceChildren(cover({ id: 'preview', title: title.value || 'Title', author: author.value, cover: picture }));
       drop.hidden = !picture;
     };
     const choices = h('div', { class: 'choices', hidden: true });
-    const others = start.olKey && h('button', { type: 'button', class: 'link', onclick: showCovers }, 'See other covers');
+    const others = h('button', { type: 'button', class: 'link', onclick: showCovers }, start.olKey ? 'See other covers' : 'Find a cover');
+    async function editionCovers() {
+      const res = await fetch(`https://openlibrary.org${start.olKey}/editions.json?limit=200`, { signal: AbortSignal.timeout(20000) });
+      if (!res.ok) throw new Error(String(res.status));
+      const { entries } = await res.json();
+      // Editions titled like this book come first, which puts its own language on top.
+      const same = (e) => (fold(e.title || '').startsWith(fold(start.title)) ? 0 : 1);
+      return [...new Set((entries || []).sort((a, b) => same(a) - same(b)).map((e) => (e.covers || [])[0]).filter((c) => c > 0))].slice(0, 40);
+    }
+    // For books added by hand: covers of the books that match the title and author typed.
+    async function titleCovers() {
+      const q = `${title.value} ${author.value}`.trim();
+      if (!q) return [];
+      await loadShelf();
+      const near = searchShelf(q, 12);
+      const more = await askOnline(q, AbortSignal.timeout(20000)).catch((err) => { if (near.length) return []; throw err; });
+      return [...new Set([...near, ...more].map((d) => (d.cover.match(/\/id\/(\d+)-/) || [])[1]).filter(Boolean))].slice(0, 40);
+    }
     async function showCovers() {
       others.disabled = true;
       choices.hidden = false;
       choices.replaceChildren(h('p', { class: 'status', role: 'status' }, 'Looking for covers…'));
       try {
-        const res = await fetch(`https://openlibrary.org${start.olKey}/editions.json?limit=200`, { signal: AbortSignal.timeout(20000) });
-        if (!res.ok) throw new Error(String(res.status));
-        const { entries } = await res.json();
-        // Editions titled like this book come first, which puts its own language on top.
-        const same = (e) => (fold(e.title || '').startsWith(fold(start.title)) ? 0 : 1);
-        const ids = [...new Set((entries || []).sort((a, b) => same(a) - same(b)).map((e) => (e.covers || [])[0]).filter((c) => c > 0))].slice(0, 40);
-        if (!ids.length) { choices.replaceChildren(h('p', { class: 'status', role: 'status' }, 'No other covers found. You can use your own picture instead.')); return; }
+        const ids = start.olKey ? await editionCovers() : await titleCovers();
+        others.disabled = false;
+        if (!ids.length) { choices.replaceChildren(h('p', { class: 'status', role: 'status' }, 'No covers found. You can use your own picture instead.')); return; }
         choices.replaceChildren(...ids.map((id, i) => {
           const pick = h('button', {
             type: 'button', 'aria-label': `Use cover ${i + 1}`,
-            onclick: () => { picture = olCover(id, 'M'); preview(); holder.scrollIntoView({ block: 'nearest' }); },
+            onclick: () => { picture = olCover(id, 'M'); guess = null; preview(); holder.scrollIntoView({ block: 'nearest' }); },
           });
           const img = h('img', { alt: '', loading: 'lazy' });
           img.addEventListener('error', () => pick.remove());
@@ -1067,10 +1111,11 @@
         const f = file.files[0];
         file.value = '';
         if (!f) return;
-        try { picture = await shrink(f); fail(''); preview(); }
+        try { picture = await shrink(f); guess = null; fail(''); preview(); }
         catch { fail('That file couldn’t be opened as a picture. Try a JPG or PNG.'); }
       },
     });
+    if (start.suggest) loadShelf().then(() => { suggest(); preview(); });
     preview();
     return h('form', {
       class: 'form',
@@ -1111,112 +1156,226 @@
     return book;
   }
 
+  /* ---------- Finding books ---------- */
+
+  // Rebo carries its own library of popular books (books.js), so finding one works
+  // at once and without internet. Open Library is asked for everything else.
+  // Each entry: [work number, title, author, cover, pages, year, Spanish title, Spanish cover, other names to search by]
+  let shelfBooks = null; // the entries, once loaded, with a searchable text each
+  let shelfLoading = null;
+
+  // Lower case, no accents or punctuation, one space before every word.
+  const plain = (s) => ` ${fold(s).replace(/['’`´]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()}`;
+  const wordsOf = (s) => plain(s).split(' ').filter(Boolean);
+
+  function loadShelf() {
+    if (!shelfLoading) {
+      shelfLoading = new Promise((done) => {
+        const s = h('script', { src: 'books.js' });
+        s.addEventListener('load', () => {
+          shelfBooks = (window.REBO_BOOKS || []).map((e) => ({ e, title: plain(e[1]), es: e[6] ? plain(e[6]) : '', author: plain(`${e[2]} ${e[8] || ''}`) }));
+          delete window.REBO_BOOKS;
+          done(shelfBooks);
+        });
+        s.addEventListener('error', () => { shelfLoading = null; s.remove(); done([]); }); // the online search still works
+        document.head.append(s);
+      });
+    }
+    return shelfLoading;
+  }
+
+  const inSpanish = /^es\b/i.test(navigator.language || '');
+  function fromShelf(b, words) {
+    const [key, title, author, art, pages, year, esTitle, esArt] = b.e;
+    const hits = (t) => words.filter((w) => t.includes(` ${w}`)).length;
+    const es = b.es && (hits(b.es) > hits(b.title) || (inSpanish && hits(b.es) === hits(b.title)));
+    return { olKey: `/works/OL${key}W`, title: es ? esTitle : title, author, cover: olCover((es && esArt) || art, 'M'), pages, year };
+  }
+
+  // True when two words are the same but for one typing slip (two in long words).
+  function nearly(a, b) {
+    const most = a.length > 7 ? 2 : a.length > 3 ? 1 : 0;
+    if (Math.abs(a.length - b.length) > most) return false;
+    let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (Math.min(...next) > most) return false;
+      row = next;
+    }
+    return row[b.length] <= most;
+  }
+
+  // The best matches in Rebo's own library; most-read first when equally good.
+  function searchShelf(q, limit) {
+    const words = wordsOf(q);
+    if (!shelfBooks || !words.length) return [];
+    const all = plain(q);
+    const rank = (b) => Math.max(...[b.title, b.es].filter(Boolean).map((t) => (t === all ? 3 : t.startsWith(all) ? 2 : words.every((w) => t.includes(` ${w}`)) ? 1 : 0)));
+    let hits = shelfBooks.filter((b) => { const t = `${b.title}${b.es}${b.author}`; return words.every((w) => t.includes(` ${w}`)); });
+    if (!hits.length) {
+      hits = shelfBooks.filter((b) => {
+        const t = `${b.title}${b.es}${b.author}`;
+        const each = t.split(' ');
+        return words.every((w) => t.includes(` ${w}`) || each.some((x) => nearly(w, x)));
+      });
+    }
+    return hits.map((b) => [rank(b), b]).sort((a, b) => b[0] - a[0]).slice(0, limit).map(([, b]) => fromShelf(b, words));
+  }
+
+  // Asks Open Library, trying again once if it is busy.
+  async function askOnline(q, signal) {
+    const isbn = q.replace(/[\s-]/g, '');
+    const isIsbn = /^(\d{9}[\dXx]|\d{13})$/.test(isbn);
+    const words = q.replace(/[^\p{L}\p{N}'’]+/gu, ' ').trim(); // its search gives ? : * and others a special meaning
+    const get = async (query) => {
+      const params = new URLSearchParams({
+        q: query, limit: '20',
+        fields: 'key,title,author_name,cover_i,first_publish_year,number_of_pages_median,editions,editions.key,editions.title,editions.cover_i',
+      });
+      for (let tries = 0; ; tries++) {
+        try {
+          const res = await fetch(`https://openlibrary.org/search.json?${params}`, { signal });
+          if (!res.ok) throw new Error(String(res.status));
+          return (await res.json()).docs || [];
+        } catch (err) {
+          if (signal.aborted || tries) throw err;
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
+    };
+    if (isIsbn) return (await get(`isbn:${isbn}`)).map((d) => fromDoc(d, ''));
+    if (!words) return [];
+    let docs = await get(words);
+    if (!docs.length) docs = await get(`${words}*`); // the last word may be half typed
+    return docs.map((d) => fromDoc(d, q)).filter((d) => d.title);
+  }
+
+  // A translated edition is used only when its title fits the search better than the
+  // original's, so searching in Spanish gives the Spanish title and cover.
+  function fromDoc(d, q) {
+    const words = wordsOf(q);
+    const score = (t) => words.filter((w) => plain(t || '').includes(w)).length;
+    let ed = (d.editions && d.editions.docs && d.editions.docs[0]) || {};
+    if (score(ed.title) <= score(d.title)) ed = {};
+    const art = ed.cover_i > 0 ? ed.cover_i : d.cover_i;
+    return {
+      olKey: d.key, title: ed.title || d.title || '', author: (d.author_name || []).slice(0, 2).join(', '),
+      cover: art > 0 ? olCover(art, 'M') : '', pages: d.number_of_pages_median, year: d.first_publish_year,
+    };
+  }
+
+  // One found book, with a button that adds it, or opens it when it is already yours.
+  function resultRow(d, shelf, open, added) {
+    const slot = h('div');
+    const owned = (b) => slot.replaceChildren(h('button', {
+      type: 'button', class: 'link', 'aria-label': `Open ${b.title}, on your ${shelfName(b.status)} shelf`,
+      onclick: () => open(b),
+    }, `In ${shelfName(b.status)}`));
+    const have = books.find((b) => b.olKey && b.olKey === d.olKey);
+    if (have) owned(have);
+    else {
+      slot.append(h('button', {
+        type: 'button', class: 'btn', 'aria-label': `Add ${d.title}`,
+        onclick: () => {
+          const book = addBook(d, shelf());
+          if (!book) return;
+          owned(book);
+          if (slot.isConnected) slot.firstChild.focus();
+          added(book);
+        },
+      }, 'Add'));
+    }
+    return h('li', null, cover({ id: 'result', ...d }),
+      h('div', { class: 'what' }, h('b', null, d.title), h('span', null, [d.author, d.year].filter(Boolean).join(', '))), slot);
+  }
+
   function openAdd(status, startQuery = '') {
+    let quick = 0;
     let timer = 0;
     let ctrl = null;
+    let turn = 0;
+    const touch = matchMedia('(pointer: coarse)').matches;
     const shelfBox = h('div');
     const drawShelf = () => shelfBox.replaceChildren(segments('Add to shelf', SHELVES.map((s) => [s.id, s.name]), status, (id) => {
       status = id; drawShelf(); shelfBox.querySelector('[aria-pressed="true"]').focus();
     }, 'add'));
     drawShelf();
 
+    // On a phone the keyboard waits until the box is tapped, so the books are in view first.
     const input = h('input', {
-      class: 'input', type: 'search', placeholder: 'Title, author or ISBN', 'aria-label': 'Find a book by title, author or ISBN', autofocus: true, value: startQuery,
-      oninput: () => { clearTimeout(timer); timer = setTimeout(lookup, 400); },
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); lookup(); } },
+      class: 'input', type: 'search', placeholder: 'Title, author or ISBN', 'aria-label': 'Find a book by title, author or ISBN', autofocus: !touch, value: startQuery,
+      enterkeyhint: 'search', autocomplete: 'off', autocorrect: 'off', spellcheck: 'false',
+      oninput: () => { clearTimeout(quick); quick = setTimeout(lookup, 150); },
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(quick); lookup(true); if (touch) input.blur(); } },
     });
     const searchBox = h('div', { class: 'search' }, icon('search'), input);
-    const message = h('p', { class: 'status', role: 'status' });
+    const lead = h('h3', { class: 'lead' });
     const results = h('ul', { class: 'results' });
-    const say = (m) => { message.textContent = m; message.hidden = !m; };
-    const IDLE = 'Search millions of books. Covers come with them.';
-    say(IDLE);
-
+    const message = h('p', { class: 'status', role: 'status' });
+    const again = h('button', { type: 'button', class: 'btn quiet', hidden: true, onclick: () => lookup(true) }, 'Try again');
     const byHand = h('div', { class: 'byhand' },
       h('button', { type: 'button', class: 'link', onclick: showForm }, 'Can’t find it? Add it by hand'));
-    const body = h('div', null, message, results, byHand);
+    const parts = [lead, results, message, again, byHand];
+    const body = h('div', null, parts);
     const dlg = dialog('Add a book', h('div', null, shelfBox, searchBox), body);
-    dlg.addEventListener('close', () => { clearTimeout(timer); if (ctrl) ctrl.abort(); });
-    if (startQuery) lookup();
+    dlg.addEventListener('close', stop);
 
-    const added = (book) => toast(`Added to ${shelfName(book.status)}`, 'Open', () => { dlg.close(); location.hash = `#/book/${book.id}`; });
+    const say = (m, retry) => { message.textContent = m; message.hidden = !m; again.hidden = !retry; };
+    const row = (d) => resultRow(d, () => status,
+      (b) => { dlg.close(); location.hash = `#/book/${b.id}`; },
+      (b) => toast(`Added to ${shelfName(b.status)}`, 'Open', () => { dlg.close(); location.hash = `#/book/${b.id}`; }));
+    function stop() { turn++; clearTimeout(quick); clearTimeout(timer); if (ctrl) ctrl.abort(); }
+
+    say('Opening the library…');
+    loadShelf().then(() => { if (dlg.isConnected && !searchBox.hidden) lookup(); });
 
     function showForm() {
-      clearTimeout(timer);
-      if (ctrl) ctrl.abort();
+      stop();
       searchBox.hidden = true;
-      const form = detailsForm({ title: input.value.trim() }, 'Add book', (v) => {
+      const form = detailsForm({ title: input.value.trim(), suggest: true }, 'Add book', (v) => {
         const book = addBook(v, status);
         if (book) { dlg.close(); toast(`Added to ${shelfName(book.status)}`, 'Open', () => { location.hash = `#/book/${book.id}`; }); }
-      }, () => { searchBox.hidden = false; body.replaceChildren(message, results, byHand); input.focus(); lookup(); });
+      }, () => { searchBox.hidden = false; body.replaceChildren(...parts); input.focus(); lookup(); });
       body.replaceChildren(form);
       form.querySelector('input:not([type="file"])').focus();
     }
 
-    async function lookup() {
+    // Rebo's own library answers while you type; the online results join below it.
+    function lookup(now) {
+      stop();
+      const mine = turn;
       const q = input.value.trim();
-      if (ctrl) ctrl.abort();
-      if (q.length < 2) { results.replaceChildren(); say(IDLE); return; }
-      const mine = ctrl = new AbortController();
-      say('Searching…');
-      const slow = setTimeout(() => mine.abort('slow'), 20000);
-      try {
-        const isbn = q.replace(/[\s-]/g, '');
-        const params = new URLSearchParams({
-          q: /^(\d{9}[\dXx]|\d{13})$/.test(isbn) ? `isbn:${isbn}` : q,
-          limit: '20',
-          fields: 'key,title,author_name,cover_i,first_publish_year,number_of_pages_median,editions,editions.key,editions.title,editions.cover_i',
-        });
-        const res = await fetch(`https://openlibrary.org/search.json?${params}`, { signal: mine.signal });
-        if (!res.ok) throw new Error(String(res.status));
-        const { docs } = await res.json();
-        if (mine !== ctrl || mine.signal.aborted) return;
-        const found = (docs || []).map((d) => fromDoc(d, q)).filter((d) => d.title);
-        results.replaceChildren(...found.map(resultRow));
-        say(found.length ? '' : `No books found for “${q}”. Check the spelling, or add it by hand.`);
-      } catch {
-        if (mine !== ctrl || (mine.signal.aborted && mine.signal.reason !== 'slow')) return;
-        results.replaceChildren();
-        say('The book search didn’t answer. Check your connection and press Enter to try again, or add the book by hand.');
-      } finally {
-        clearTimeout(slow);
+      body.parentElement.scrollTop = 0;
+      if (q.length < 2) {
+        const popular = (shelfBooks || []).slice(0, 40).map((b) => fromShelf(b, []));
+        lead.textContent = 'Popular books';
+        lead.hidden = !popular.length;
+        results.replaceChildren(...popular.map(row));
+        say(popular.length ? 'Search above to find any other book.' : 'Search by title, author or ISBN.');
+        return;
       }
-    }
-
-    // A translated edition is used only when its title fits the search better than the
-    // original's, so searching in Spanish gives the Spanish title and cover.
-    function fromDoc(d, q) {
-      const words = fold(q).split(/\s+/).filter(Boolean);
-      const score = (t) => words.filter((w) => fold(t || '').includes(w)).length;
-      let ed = (d.editions && d.editions.docs && d.editions.docs[0]) || {};
-      if (score(ed.title) <= score(d.title)) ed = {};
-      const art = ed.cover_i > 0 ? ed.cover_i : d.cover_i;
-      return {
-        olKey: d.key, title: ed.title || d.title || '', author: (d.author_name || []).slice(0, 2).join(', '),
-        cover: art > 0 ? olCover(art, 'M') : '', pages: d.number_of_pages_median, year: d.first_publish_year,
-      };
-    }
-
-    function resultRow(d) {
-      const slot = h('div');
-      const owned = (b) => slot.replaceChildren(h('button', {
-        type: 'button', class: 'link', 'aria-label': `Open ${b.title}, on your ${shelfName(b.status)} shelf`,
-        onclick: () => { dlg.close(); location.hash = `#/book/${b.id}`; },
-      }, `In ${shelfName(b.status)}`));
-      const have = books.find((b) => b.olKey && b.olKey === d.olKey);
-      if (have) owned(have);
-      else {
-        slot.append(h('button', {
-          type: 'button', class: 'btn', 'aria-label': `Add ${d.title}`,
-          onclick: () => {
-            const book = addBook(d, status);
-            if (!book) return;
-            owned(book); slot.firstChild.focus(); added(book);
-          },
-        }, 'Add'));
-      }
-      return h('li', null, cover({ id: 'result', ...d }),
-        h('div', { class: 'what' }, h('b', null, d.title), h('span', null, [d.author, d.year].filter(Boolean).join(', '))), slot);
+      lead.hidden = true;
+      const found = searchShelf(q, 30);
+      results.replaceChildren(...found.map(row));
+      say(found.length ? 'Looking for more online…' : 'Searching…');
+      timer = setTimeout(async () => {
+        ctrl = new AbortController();
+        const mineCtrl = ctrl;
+        const slow = setTimeout(() => mineCtrl.abort(), 20000);
+        try {
+          const seen = new Set(found.map((d) => d.olKey));
+          const more = (await askOnline(q, mineCtrl.signal)).filter((d) => !seen.has(d.olKey));
+          if (mine !== turn) return;
+          results.append(...more.map(row));
+          say(results.children.length ? '' : `No books found for “${q}”. Check the spelling, or add it by hand.`);
+        } catch {
+          if (mine !== turn) return;
+          say(found.length ? 'The online search didn’t answer, so these are only the books saved in Rebo.' : 'That book isn’t in Rebo’s own library, and the online search didn’t answer. Check your connection.', true);
+        } finally {
+          clearTimeout(slow);
+        }
+      }, now ? 0 : 450);
     }
   }
 
